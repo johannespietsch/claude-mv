@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""
+claude-mv: move/rename a directory and migrate matching Claude Code session
+history under ~/.claude/projects/ so /resume keeps working at the new path.
+
+Usage:
+  claude-mv [-n|--dry-run] <source> <destination>
+
+Behavior:
+  - mv-style: if <destination> is an existing directory, <source> is moved
+    INTO it (final path = <destination>/<basename(source)>).
+  - If <destination> lives inside <source> (e.g. flattening foo -> foo/web),
+    the move is done via a sibling temp dir.
+  - Any ~/.claude/projects/<encoded-source> dir is renamed to the encoded
+    destination. Nested project dirs (subpaths of source) are migrated too.
+  - Path encoding follows current Claude Code: only "/" is replaced with "-".
+    Older sessions used a lossier encoding (also replaced "." "_" " "). Those
+    won't match; this tool prints a warning if it sees a likely-old variant.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import sys
+from pathlib import Path
+
+
+PROJECTS_ROOT = Path.home() / ".claude" / "projects"
+
+
+def encode(path: Path) -> str:
+    return str(path).replace("/", "-")
+
+
+def find_history_dirs(src_encoded: str) -> list[Path]:
+    if not PROJECTS_ROOT.exists():
+        return []
+    hits: list[Path] = []
+    for entry in PROJECTS_ROOT.iterdir():
+        if not entry.is_dir():
+            continue
+        if entry.name == src_encoded or entry.name.startswith(src_encoded + "-"):
+            hits.append(entry)
+    return hits
+
+
+def find_legacy_variants(src: Path) -> list[Path]:
+    """Find history dirs that look like they encode src under the older
+    lossier scheme (./_/space -> -). Returns ones that don't already match
+    the current encoding."""
+    if not PROJECTS_ROOT.exists():
+        return []
+    current = encode(src)
+    # build a regex where every non-slash special char in src might be "-"
+    pattern = "^" + re.escape(current).replace(r"\.", "[.-]").replace("_", "[_-]").replace(r"\ ", "[ -]") + "$"
+    rx = re.compile(pattern)
+    out = []
+    for entry in PROJECTS_ROOT.iterdir():
+        if not entry.is_dir() or entry.name == current:
+            continue
+        if rx.match(entry.name):
+            out.append(entry)
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="claude-mv", add_help=True)
+    ap.add_argument("-n", "--dry-run", action="store_true", help="show actions without performing them")
+    ap.add_argument("source")
+    ap.add_argument("destination")
+    args = ap.parse_args()
+
+    src = Path(args.source).expanduser().resolve()
+    if not src.exists():
+        print(f"error: source not found: {src}", file=sys.stderr)
+        return 1
+    if not src.is_dir():
+        print(f"error: source is not a directory: {src}", file=sys.stderr)
+        return 1
+
+    dst_arg = Path(args.destination).expanduser()
+    # mv semantics: if dst is an existing dir (and not the src itself), move INTO it
+    if dst_arg.exists() and dst_arg.is_dir() and dst_arg.resolve() != src:
+        dst = (dst_arg.resolve() / src.name)
+    else:
+        # resolve parent (which must exist or be creatable) then attach name
+        dst_parent = dst_arg.parent.expanduser()
+        dst = (dst_parent.resolve() if dst_parent.exists() else dst_parent.absolute()) / dst_arg.name
+
+    if dst.exists():
+        print(f"error: destination already exists: {dst}", file=sys.stderr)
+        return 1
+    if dst == src:
+        print("error: source and destination are the same", file=sys.stderr)
+        return 1
+
+    # Detect "destination is inside source" (e.g. foo -> foo/web).
+    try:
+        dst.relative_to(src)
+        nested = True
+    except ValueError:
+        nested = False
+
+    src_encoded = encode(src)
+    dst_encoded = encode(dst)
+    history = find_history_dirs(src_encoded)
+    rename_pairs: list[tuple[Path, Path]] = []
+    for h in history:
+        suffix = h.name[len(src_encoded):]
+        rename_pairs.append((h, PROJECTS_ROOT / (dst_encoded + suffix)))
+
+    for _, new in rename_pairs:
+        if new.exists():
+            print(f"error: claude history target already exists: {new}", file=sys.stderr)
+            return 1
+
+    legacy = find_legacy_variants(src)
+    if legacy:
+        print("note: found likely legacy-encoded history dirs (older Claude Code")
+        print("      encoded '.', '_', ' ' as '-'). These won't be migrated:")
+        for l in legacy:
+            print(f"      - {l.name}")
+
+    # Plan summary
+    print(f"src:  {src}")
+    print(f"dst:  {dst}")
+    if nested:
+        tmp = src.parent / f".{src.name}.claude-mv-tmp"
+        print(f"plan: nested move via {tmp}")
+    for old, new in rename_pairs:
+        print(f"hist: {old.name}\n   -> {new.name}")
+    if not rename_pairs:
+        print("hist: (no matching Claude history dirs)")
+
+    if args.dry_run:
+        print("(dry-run; no changes made)")
+        return 0
+
+    # Perform moves
+    try:
+        if nested:
+            tmp = src.parent / f".{src.name}.claude-mv-tmp"
+            if tmp.exists():
+                print(f"error: temp path already exists: {tmp}", file=sys.stderr)
+                return 1
+            shutil.move(str(src), str(tmp))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp), str(dst))
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+        print(f"moved: {src} -> {dst}")
+
+        for old, new in rename_pairs:
+            shutil.move(str(old), str(new))
+            print(f"renamed history: {old.name} -> {new.name}")
+    except Exception as e:
+        print(f"error during move: {e}", file=sys.stderr)
+        return 2
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
